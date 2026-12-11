@@ -16,10 +16,12 @@ test("provider wallet preparation binds identity and grows full storage without 
   assert.deepEqual(cachedProviderWallet(snapshot, missing.address, 100)?.data, data);
   assert.equal(cachedProviderWallet(snapshot, missing.address, 101), undefined);
   assert.throws(() => cachedProviderWallet({ ...snapshot, address: owner.toString() }, missing.address, 100), /Invalid provider wallet snapshot/);
-  const read = async () => ({ owner: program, data });
+  const read = async () => ({ owner: program, data, lamports: 3_169_920n });
   assert.equal((await prepareProviderWallet(program, market, owner, read)).instructions.length, 0);
   data.writeUInt32LE(8, 108);
   const full = await prepareProviderWallet(program, market, owner, read);
+  assert.equal(full.lamports, 3_169_920n);
+  assert.equal(cachedProviderWallet({ ...snapshot, lamports: "3169920" }, missing.address, 100)?.lamports, "3169920");
   assert.deepEqual(full.instructions.map(ix => Buffer.from(ix.data).toString("hex")), ["0e7cedad30bd29ae", "1266c09032fe285b10000000"]);
   data.writeUInt32LE(9, 108);
   assert.throws(() => decodeProviderWallet({ owner: program, data }, program, market, owner), /Invalid provider wallet/);

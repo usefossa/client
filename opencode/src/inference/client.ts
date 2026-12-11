@@ -819,7 +819,7 @@ export class FossaClient {
           let ledgerRent = 0n;
           if (ledger?.rentSize) {
             const rent = BigInt(await this.rpc.getMinimumBalanceForRentExemption(ledger.rentSize));
-            const previous = ledger.previousSize ? BigInt(await this.rpc.getMinimumBalanceForRentExemption(ledger.previousSize)) : 0n;
+            const previous = ledger.previousSize ? BigInt(ledger.lamports ?? await this.rpc.getBalance(ledger.address, "processed")) : 0n;
             ledgerRent = rent > previous ? rent - previous : 0n;
           }
           if (ledger?.instructions.length) tx.add(...ledger.instructions);
