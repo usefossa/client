@@ -4,15 +4,15 @@ import { Buffer } from "buffer";
 const HEADER = 112, STRIDE = 48;
 const DISCRIMINATOR = Buffer.from([89, 4, 132, 220, 207, 78, 178, 52]);
 const names = { initialize: "2b3d7d77c7961cf6", grow: "1266c09032fe285b", prune: "0e7cedad30bd29ae", close: "42c312f1e335d339" };
-type Account = { owner: PublicKey; data: Uint8Array };
-export interface ProviderWalletSnapshot { address: string; owner: string; data: string; slot: number; snapshotSlot: number; version: number }
+type Account = { owner: PublicKey; data: Uint8Array; lamports?: bigint | number | string };
+export interface ProviderWalletSnapshot { address: string; owner: string; data: string; slot: number; snapshotSlot: number; version: number; lamports?: string }
 const meta = (pubkey: PublicKey, isWritable = false, isSigner = false) => ({ pubkey, isWritable, isSigner });
 
 export function cachedProviderWallet(snapshot: ProviderWalletSnapshot | null | undefined, address: PublicKey, minimumSlot: number): Account | undefined {
   if (!snapshot || !Number.isSafeInteger(snapshot.snapshotSlot) || snapshot.snapshotSlot < minimumSlot) return;
   if (snapshot.address !== address.toString() || !Number.isSafeInteger(snapshot.slot) || snapshot.slot < 0 || snapshot.slot > snapshot.snapshotSlot
     || typeof snapshot.data !== "string" || snapshot.data.length > 14_000_000 || snapshot.data.length % 4 !== 0 || /[^A-Za-z0-9+/=]|=[^=]|={3}/.test(snapshot.data)) throw Error("Invalid provider wallet snapshot.");
-  return { owner: new PublicKey(snapshot.owner), data: Buffer.from(snapshot.data, "base64") };
+  return { owner: new PublicKey(snapshot.owner), data: Buffer.from(snapshot.data, "base64"), lamports: snapshot.lamports };
 }
 
 export async function providerWalletAddress(program: PublicKey, market: PublicKey, owner: PublicKey) {
@@ -44,8 +44,9 @@ export async function prepareProviderWallet(program: PublicKey, market: PublicKe
   const state = decodeProviderWallet(info, program, market, owner);
   if (state.count < state.capacity) return { address, bump, entries: state.count, instructions: [], rentSize: 0 };
   if (state.capacity > 0xffffffff - 8) throw Error("Provider wallet storage is full.");
+  if (info.lamports !== undefined && !/^\d{1,20}$/.test(String(info.lamports))) throw Error("Invalid provider wallet balance.");
   const size = HEADER + STRIDE * (state.capacity + 8);
-  return { address, bump, entries: state.count, instructions: [providerWalletInstruction("prune", program, market, owner, address), providerWalletInstruction("grow", program, market, owner, address, owner, state.capacity + 8)], rentSize: size, previousSize: HEADER + STRIDE * state.capacity };
+  return { address, bump, entries: state.count, instructions: [providerWalletInstruction("prune", program, market, owner, address), providerWalletInstruction("grow", program, market, owner, address, owner, state.capacity + 8)], rentSize: size, lamports: info.lamports, previousSize: HEADER + STRIDE * state.capacity };
 }
 
 export async function providerLimitPageAddress(program: PublicKey, market: PublicKey, page: number) {
