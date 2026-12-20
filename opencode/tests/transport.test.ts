@@ -10,12 +10,14 @@ test("transport normalizes OpenCode sampling and preserves uncertain payment rec
   const directory = mkdtempSync(join(tmpdir(), "fossa-error-transport-")), store = new Store(directory), owner = await Keypair.generate();
   const symbol = Symbol.for("fossa.opencode.local-wallet-store"), cache = globalThis as Record<symbol, unknown>, previous = cache[symbol]; cache[symbol] = store;
   const cfg = { programId: owner.publicKey.toString(), market: owner.publicKey.toString(), providerList: owner.publicKey.toString(), usdcMint: owner.publicKey.toString(), opencode: { siteUrl: "https://example.invalid", maxInputTokens: 1024, maxRequestBytes: 2200000, pollIntervalMs: 100, catalogMaxAgeMs: 5000 } };
+  const model = { id: "fixture/coder", outputTokens: 32, offers: [{ checkpoint: "07".repeat(32), checkpointName: "1017", checkpointOrder: 0, active: true, contextTokens: 1024, inputBoundTokens: 1024, outputTokens: 32, modalities: { input: ["text"], output: ["text"] } }] };
+  const models = [{ ...model, settings: { maxTokens: 32, temperature: 0.7, topP: 0.8 } }, { ...model, id: "fixture/plain" }];
   let status = 500, oversized = false;
   let outboundBody: unknown;
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
     const path = new URL(request.url).pathname;
     if (path.endsWith("/config")) return Response.json(cfg);
-    if (path.endsWith("/catalog")) return Response.json({ ready: true, programId: cfg.programId, market: cfg.market, providerList: cfg.providerList, models: [{ id: "fixture/coder", outputTokens: 32, offers: [{ checkpoint: "07".repeat(32), checkpointName: "1017", checkpointOrder: 0, active: true, contextTokens: 1024, inputBoundTokens: 1024, outputTokens: 32, modalities: { input: ["text"], output: ["text"] } }] }] });
+    if (path.endsWith("/catalog")) return Response.json({ ready: true, programId: cfg.programId, market: cfg.market, providerList: cfg.providerList, models });
     return new Response(oversized ? "x".repeat(65_537) : JSON.stringify({ error: { message: "Try later", code: "unavailable" } }), { status, headers: { "content-type": "application/json", "retry-after": "5" } });
   } });
   const account = { walletId: "fixture", wallet: owner.publicKey.toString(), lane: owner.publicKey.toString(), name: "Fixture", apiUrl: server.url.origin, access: "fixture", refresh: "fixture", expires: Date.now() + 60000 };
@@ -37,14 +39,17 @@ test("transport normalizes OpenCode sampling and preserves uncertain payment rec
       rpc: { register: async () => ({ events: { emit: async () => {} } }) },
     } as never) as () => Promise<void>;
     const samplingCases = [
-      { fields: { topP: 0.9 }, expected: { top_p: 0.9 } },
-      { fields: { topP: 0.9, top_p: 0 }, expected: { top_p: 0 } },
-      { fields: { top_p: 0.5 }, expected: { top_p: 0.5 } },
+      { modelId: model.id, fields: {}, expected: { temperature: 0.7, top_p: 0.8 } },
+      { modelId: model.id, fields: { topP: 0.9 }, expected: { temperature: 0.7, top_p: 0.9 } },
+      { modelId: model.id, fields: { topP: 0.9, top_p: 0, temperature: 0 }, expected: { temperature: 0, top_p: 0 } },
+      { modelId: model.id, fields: { top_p: 0.5 }, expected: { temperature: 0.7, top_p: 0.5 } },
+      { modelId: model.id, fields: { top_p: null, temperature: null }, expected: { temperature: null, top_p: null } },
+      { modelId: "fixture/plain", fields: {}, expected: {} },
     ];
-    for (status of [401, 429, 500]) for (oversized of [false, true]) for (const { fields, expected } of samplingCases) {
+    for (status of [401, 429, 500]) for (oversized of [false, true]) for (const { modelId, fields, expected } of samplingCases) {
       const event = { headers: {} as Record<string, string>, sessionID: "fixture", kind: "primary", baseURL: "" };
       for (let attempt = 0; ; attempt++) { try { await hooks["model.request"](event); break; } catch (error) { if (attempt === 100) throw error; await Bun.sleep(5); } }
-      const body = { model: "fixture/coder", messages: [] };
+      const body = { model: modelId, messages: [] };
       const response = await fetch(`${event.baseURL}/chat/completions`, { method: "POST", headers: event.headers, body: JSON.stringify({ ...body, ...fields }) });
       expect(outboundBody).toEqual({ ...body, ...expected });
       expect(response.status).toBe(oversized ? 409 : status);

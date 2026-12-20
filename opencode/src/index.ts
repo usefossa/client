@@ -94,13 +94,12 @@ export default Plugin.define({
           value = await requireClient();
           if (!store.unlocked(value.account.walletId)) throw new FossaError("WALLET_LOCKED", "Enter your passphrase to unlock your Fossa wallet, then send your message again.");
           const parsed = await request.json() as Record<string, unknown>;
-          if ("topP" in parsed) {
-            if (!Object.hasOwn(parsed, "top_p")) parsed.top_p = parsed.topP;
-            delete parsed.topP;
-          }
           if (typeof parsed.model === "string") parsed.model = catalog?.aliases?.[parsed.model] ?? parsed.model;
           const model = catalog?.models.find(model => model.id === parsed.model);
           if (!model) throw new FossaError("MODEL_UNAVAILABLE", "Fossa model is no longer available.");
+          if (!Object.hasOwn(parsed, "temperature")) parsed.temperature = model.settings?.temperature;
+          if (!Object.hasOwn(parsed, "top_p")) parsed.top_p = Object.hasOwn(parsed, "topP") ? parsed.topP : model.settings?.topP;
+          delete parsed.topP;
           if (Array.isArray(parsed.tools) && parsed.tools.length && !model.capabilities?.tools) throw new FossaError("TOOLS_UNAVAILABLE", "Selected provider does not support coding tools.");
           const requested = parsed.max_tokens ?? parsed.max_completion_tokens;
           if (requested !== undefined && (!Number.isSafeInteger(requested) || Number(requested) < 1)) throw new FossaError("TOKEN_LIMIT", "Invalid output token limit.");
@@ -147,7 +146,6 @@ export default Plugin.define({
         compatibility: { reasoningField: "reasoning_content", maxTokensField: "max_tokens", requireFinishReason: true },
         limit: { context: limits.context, output: limits.output },
         variants: (model.variants ?? (model.effort ?? []).map(id => ({ id, body: { reasoning_effort: id } }))).map(variant => ({ ...variant, id: Model.VariantID.make(variant.id) })),
-        settings: model.settings ? { temperature: model.settings.temperature, topP: model.settings.topP } : {},
         body: model.variants?.at(-1)?.body ?? {},
         cost: price ? [{ input: Model.Cost.fields.input.make(price.inputRate / 1_000_000), output: Model.Cost.fields.input.make(price.outputRate / 1_000_000), cache: { read: Model.Cost.fields.input.make(price.cachedRate / 1_000_000), write: Model.Cost.fields.input.make(price.inputRate / 1_000_000) } }] : [],
       });
