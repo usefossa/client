@@ -6,11 +6,12 @@ import { join } from "node:path";
 import { FossaClient } from "../src/inference/client";
 import { Store, type Pending } from "../src/account/store";
 
-test("transport bounds every provider error and preserves uncertain payment recovery", async () => {
+test("transport normalizes OpenCode sampling and preserves uncertain payment recovery on provider errors", async () => {
   const directory = mkdtempSync(join(tmpdir(), "fossa-error-transport-")), store = new Store(directory), owner = await Keypair.generate();
   const symbol = Symbol.for("fossa.opencode.local-wallet-store"), cache = globalThis as Record<symbol, unknown>, previous = cache[symbol]; cache[symbol] = store;
   const cfg = { programId: owner.publicKey.toString(), market: owner.publicKey.toString(), providerList: owner.publicKey.toString(), usdcMint: owner.publicKey.toString(), opencode: { siteUrl: "https://example.invalid", maxInputTokens: 1024, maxRequestBytes: 2200000, pollIntervalMs: 100, catalogMaxAgeMs: 5000 } };
   let status = 500, oversized = false;
+  let outboundBody: unknown;
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
     const path = new URL(request.url).pathname;
     if (path.endsWith("/config")) return Response.json(cfg);
@@ -21,9 +22,10 @@ test("transport bounds every provider error and preserves uncertain payment reco
   await store.save(account, { owner: [...owner.secretKey], bookings: {} });
   const start = FossaClient.prototype.start, request = FossaClient.prototype.request;
   FossaClient.prototype.start = async function () { this.stop(); };
-  FossaClient.prototype.request = async function (id) {
+  FossaClient.prototype.request = async function (id, _modelId, body) {
+    outboundBody = JSON.parse(body);
     store.put({ id, wallet: account.wallet, booking: "fixture", generation: "1", kind: "inference", stage: "inference", created: Date.now(), signature: "preserved", transaction: "preserved" } as Pending);
-    return { url: `${server.url.origin}/inference`, headers: new Headers({ "x-fossa-call-id": id }), body: "{}", deadline: Date.now() + 5000 };
+    return { url: `${server.url.origin}/inference`, headers: new Headers({ "x-fossa-call-id": id }), body, deadline: Date.now() + 5000 };
   };
   const hooks: Record<string, (event: any) => Promise<void>> = {}; let cleanup: (() => Promise<void>) | undefined;
   try {
@@ -34,10 +36,17 @@ test("transport bounds every provider error and preserves uncertain payment reco
       session: { hook: async (name: string, callback: typeof hooks[string]) => { hooks[name] = callback; } },
       rpc: { register: async () => ({ events: { emit: async () => {} } }) },
     } as never) as () => Promise<void>;
-    for (status of [401, 429, 500]) for (oversized of [false, true]) {
+    const samplingCases = [
+      { fields: { topP: 0.9 }, expected: { top_p: 0.9 } },
+      { fields: { topP: 0.9, top_p: 0 }, expected: { top_p: 0 } },
+      { fields: { top_p: 0.5 }, expected: { top_p: 0.5 } },
+    ];
+    for (status of [401, 429, 500]) for (oversized of [false, true]) for (const { fields, expected } of samplingCases) {
       const event = { headers: {} as Record<string, string>, sessionID: "fixture", kind: "primary", baseURL: "" };
       for (let attempt = 0; ; attempt++) { try { await hooks["model.request"](event); break; } catch (error) { if (attempt === 100) throw error; await Bun.sleep(5); } }
-      const response = await fetch(`${event.baseURL}/chat/completions`, { method: "POST", headers: event.headers, body: JSON.stringify({ model: "fixture/coder", messages: [] }) });
+      const body = { model: "fixture/coder", messages: [] };
+      const response = await fetch(`${event.baseURL}/chat/completions`, { method: "POST", headers: event.headers, body: JSON.stringify({ ...body, ...fields }) });
+      expect(outboundBody).toEqual({ ...body, ...expected });
       expect(response.status).toBe(oversized ? 409 : status);
       expect(await response.text()).toContain(oversized ? "byte limit" : "Try later");
       if (!oversized) expect(response.headers.get("retry-after")).toBe("5");
