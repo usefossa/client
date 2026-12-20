@@ -94,6 +94,10 @@ export default Plugin.define({
           value = await requireClient();
           if (!store.unlocked(value.account.walletId)) throw new FossaError("WALLET_LOCKED", "Enter your passphrase to unlock your Fossa wallet, then send your message again.");
           const parsed = await request.json() as Record<string, unknown>;
+          if ("topP" in parsed) {
+            if (!Object.hasOwn(parsed, "top_p")) parsed.top_p = parsed.topP;
+            delete parsed.topP;
+          }
           if (typeof parsed.model === "string") parsed.model = catalog?.aliases?.[parsed.model] ?? parsed.model;
           const model = catalog?.models.find(model => model.id === parsed.model);
           if (!model) throw new FossaError("MODEL_UNAVAILABLE", "Fossa model is no longer available.");
