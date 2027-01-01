@@ -25,6 +25,12 @@ const meta = (pubkey: PublicKey, isWritable = false, isSigner = false) => ({ pub
 const discriminator = (name: string) => createHash("sha256").update(name).digest().subarray(0, 8);
 const ix = (programId: PublicKey, name: string, data: Buffer, keys: ReturnType<typeof meta>[]) => new TransactionInstruction({ programId, data: Buffer.concat([discriminator(`global:${name}`), data]), keys });
 const terminal = new Set(["settled", "released", "failed", "expired"]);
+function blocksBooking(row: Pending, session: string) {
+  if (row.stage !== "uncertain") return row.stage === "prepared" || row.stage === "sent";
+  if (row.kind !== "inference" || !row.reservationConfirmed) return true;
+  // a confirmed hold occupies its slot and funds. keep ambiguous retries in the same chat blocked.
+  return !row.rejectionStatus && (!session || !row.session || row.session === session);
+}
 // six slot signers and the wallet fit in one legacy transaction.
 const slotsPerTransaction = 6;
 const bookingSlotTimeout = () => new FossaError("BOOKING_POOL_BUSY", "Timed out waiting for a booking slot. Retry after another request finishes, or increase your slot count in Fossa Settings → Booking slots.");
@@ -562,10 +568,12 @@ export class FossaClient {
       if (generation < BigInt(row.generation)) throw new FossaError("RECOVERY_PENDING", "Booking state is still synchronizing.");
       if (generation > BigInt(row.generation)) row.stage = "released";
       else if (data[148] !== 0) { row.charge = data.readBigUInt64LE(160).toString(); row.stage = BigInt(row.charge) ? "settled" : "released"; }
-      // confirmed, undispatched reservations occupy storage and funds without blocking other chats.
-      else if (row.dispatchStarted === false || row.dispatchStarted === undefined && !row.provider && !row.endpoint && row.providerRequestMs === undefined) row.stage = "reserved";
+      else {
+        row.reservationConfirmed = true;
+        if (row.dispatchStarted === false || row.dispatchStarted === undefined && !row.provider && !row.endpoint && row.providerRequestMs === undefined) row.stage = "reserved";
+      }
       this.store.put(row);
-      if (row.cancelRequested && data[148] === 0 && generation === BigInt(row.generation)) {
+      if (row.cancelRequested && !row.cancelSent && !this.cancellations.has(row.id) && data[148] === 0 && generation === BigInt(row.generation)) {
         const provider = new PublicKey(data.subarray(40, 72)).toString();
         const model = (await this.modelBook(row.model))?.models.find(model => model.id === row.model);
         const offer = model?.offers.find(offer => offer.provider.wallet === provider && (data[356] === 3 ? offer.providerLimitId === data.readUInt32LE(352) : data[356] === 2 || offer.slot === data.readUInt32LE(352)));
@@ -783,11 +791,11 @@ export class FossaClient {
         if (existing.provider && existing.endpoint) return this.authorize(existing, existing.automaticOutput === undefined ? body : JSON.stringify({ ...JSON.parse(body), max_tokens: existing.automaticOutput }));
         throw new FossaError("SUBMISSION_UNCERTAIN", "Existing booking is unresolved. Use /fossa to recover it.");
       }
-      if (this.rows(true).some(row => ["prepared", "sent", "uncertain"].includes(row.stage))) {
+      if (this.rows(true).some(row => blocksBooking(row, session))) {
         const recoveryAt = Date.now();
         await this.reconcile(true);
         recoveryWaitMs += Date.now() - recoveryAt;
-        if (this.rows(true).some(row => ["prepared", "sent", "uncertain"].includes(row.stage))) throw new FossaError("RECOVERY_PENDING", "Previous payment is recovering automatically. Try again once its release is confirmed.");
+        if (this.rows(true).some(row => blocksBooking(row, session))) throw new FossaError("RECOVERY_PENDING", "Previous payment is recovering automatically. Try again once its release is confirmed.");
       }
       this.requireLiveWallet();
       let wallet = this.availableWallet();
@@ -952,7 +960,19 @@ export class FossaClient {
     if (!row) return response;
     row.responseHeadersAt ??= Date.now();
     if (row.dispatchStarted !== true) { row.dispatchStarted = true; this.store.put(row); }
-    if (!response.ok) { row.stage = "uncertain"; this.store.put(row); this.progress(row.id, { stage: "error", message: `Provider returned ${response.status}. Payment is recovering automatically.` }); void this.recoverPending(); return response; }
+    if (!response.ok) {
+      row.stage = "uncertain";
+      // never cancel a duplicate dispatch (409) or assume a gateway failure means rejection.
+      if ([400, 401, 403, 404, 405, 413, 422, 429].includes(response.status)) {
+        row.rejectionStatus = response.status;
+        row.cancelRequested = true;
+      }
+      this.store.put(row);
+      if (row.cancelRequested) void this.cancel(row.id).catch(() => {});
+      this.progress(row.id, { stage: "error", message: `Provider returned ${response.status}. Payment is recovering automatically.` });
+      void this.recoverPending();
+      return response;
+    }
     if (!response.body) { row.stage = "uncertain"; this.store.put(row); this.progress(row.id, { stage: "uncertain", message: "Empty provider response · reconciling payment…" }); void this.recoverPending(); return response; }
     const reader = response.body.getReader(), decoder = new TextDecoder(), eventStream = response.headers.get("content-type")?.includes("text/event-stream");
     let pending = "", pendingBytes = 0, data: string[] = [], eventBytes = 0, bytes = 0, completed = false, started = false, failed = false, finished = false;

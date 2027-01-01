@@ -387,7 +387,7 @@ for (const legacy of [false, true]) providerTest(`confirmed undispatched ${legac
   } finally { await f.close(); }
 });
 
-for (const legacy of [false, true]) providerTest(`possibly dispatched ${legacy ? "legacy" : "journaled"} request keeps recovery guard`, async () => {
+for (const legacy of [false, true]) providerTest(`confirmed ${legacy ? "legacy" : "journaled"} hold blocks only ambiguous retries in its chat`, async () => {
   const f = await fixture(), body = JSON.stringify({ model: "fixture/coder", messages: [{ role: "user", content: "Hello" }], max_tokens: 128 });
   try {
     await f.client.request("interrupted", "fixture/coder", body, "session", "primary", new AbortController().signal);
@@ -396,9 +396,14 @@ for (const legacy of [false, true]) providerTest(`possibly dispatched ${legacy ?
     expect(row.dispatchStarted).toBe(true);
     if (legacy) delete row.dispatchStarted;
     row.stage = "uncertain"; f.store.put(row);
-    await expect(f.client.request("replacement", "fixture/coder", body, "other-chat", "primary", new AbortController().signal)).rejects.toThrow("Previous payment");
-    expect(f.store.pending(f.account.wallet)[0].stage).toBe("uncertain");
+    await expect(f.client.request("replacement", "fixture/coder", body, "session", "primary", new AbortController().signal)).rejects.toThrow("Previous payment");
+    expect(f.store.pending(f.account.wallet)[0]).toMatchObject({ stage: "uncertain", reservationConfirmed: true });
     expect(f.submissions()).toBe(1);
+    const free = await f.addBooking();
+    const next = await f.client.request("unrelated", "fixture/coder", body, "other-chat", "primary", new AbortController().signal);
+    expect(next.headers.get("x-fossa-booking")).toBe(free);
+    expect(f.store.pending(f.account.wallet)[0].signature).toBe(row.signature);
+    expect(f.submissions()).toBe(2);
   } finally { await f.close(); }
 });
 
@@ -644,13 +649,41 @@ providerTest("continued chat signs unrestricted caps and cache provenance before
   } finally { await f.close(); }
 });
 
-providerTest("uncertain provider acceptance blocks a second payment until chain outcome is known", async () => {
+for (const status of [401, 429]) providerTest(`provider ${status} cancels the rejected generation and isolates its funds`, async () => {
+  const f = await fixture();
+  try {
+    const body = JSON.stringify({ model: "fixture/coder", messages: [{ role: "user", content: "hello" }], max_tokens: 128 });
+    const signal = new AbortController().signal;
+    const routed = await f.client.request("rejected", "fixture/coder", body, "session", "primary", signal);
+    f.client.dispatched("rejected", Date.now());
+    const original = f.store.request("rejected", f.account.wallet)!;
+    f.client.response(new Request(routed.url, { headers: routed.headers }), new Response("Rejected", { status }));
+    await f.client["cancellations"].get("rejected");
+    await f.client["recoverPending"]();
+    expect(f.store.request("rejected", f.account.wallet)).toMatchObject({
+      reservationConfirmed: true, cancelRequested: true, cancelSent: true, rejectionStatus: status,
+      signature: original.signature, generation: original.generation, stage: "uncertain",
+    });
+    expect((await fetch(routed.url, { method: "POST", headers: routed.headers, body })).status).toBe(409);
+    await expect(f.client.request("rejected", "fixture/coder", body, "session", "primary", signal)).rejects.toThrow("cancelled");
+    const wallet = f.client["availableWallet"]();
+    expect(BigInt(wallet.freeAtomic) + BigInt(wallet.usdcAtomic) + BigInt(original.reserve)).toBe(10_000_000n);
+    expect(wallet.bookings.some(slot => slot.address === original.booking)).toBe(false);
+    const free = await f.addBooking();
+    const next = await f.client.request("next", "fixture/coder", body, "session", "primary", signal);
+    expect(next.headers.get("x-fossa-booking")).toBe(free);
+    expect(f.submissions()).toBe(2);
+  } finally { await f.close(); }
+});
+
+for (const status of [409, 502]) providerTest(`ambiguous provider ${status} keeps same-chat recovery without cancelling a live booking`, async () => {
   const f = await fixture();
   try {
     const body = JSON.stringify({ model: "fixture/coder", messages: [{ role: "user", content: "hello" }], max_tokens: 128 });
     const routed = await f.client.request("first", "fixture/coder", body, "session", "primary", new AbortController().signal);
-    f.client.response(new Request(routed.url, { headers: routed.headers }), new Response("Unknown provider outcome", { status: 502 }));
+    f.client.response(new Request(routed.url, { headers: routed.headers }), new Response("Unknown provider outcome", { status }));
     await expect(f.client.request("replacement", "fixture/coder", body, "session", "primary", new AbortController().signal)).rejects.toThrow("recovering automatically");
+    expect(f.store.request("first", f.account.wallet)!.cancelRequested).toBeUndefined();
     expect(f.submissions()).toBe(1);
   } finally { await f.close(); }
 });
