@@ -13,11 +13,17 @@ test("transport normalizes OpenCode sampling and preserves uncertain payment rec
   const model = { id: "fixture/coder", outputTokens: 32, offers: [{ checkpoint: "07".repeat(32), checkpointName: "1017", checkpointOrder: 0, active: true, contextTokens: 1024, inputBoundTokens: 1024, outputTokens: 32, modalities: { input: ["text"], output: ["text"] } }] };
   const models = [{ ...model, settings: { maxTokens: 32, temperature: 0.7, topP: 0.8 } }, { ...model, id: "fixture/plain" }];
   let status = 500, oversized = false;
+  let retries: (string | null)[] | undefined;
   let outboundBody: unknown;
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
     const path = new URL(request.url).pathname;
     if (path.endsWith("/config")) return Response.json(cfg);
     if (path.endsWith("/catalog")) return Response.json({ ready: true, programId: cfg.programId, market: cfg.market, providerList: cfg.providerList, models });
+    if (retries) {
+      retries.push(request.headers.get("x-fossa-call-id"));
+      if (retries.length === 1) return Response.json({ error: { code: "booking_generation_changed" } }, { status: 401 });
+      return Response.json({ ok: true });
+    }
     return new Response(oversized ? "x".repeat(65_537) : JSON.stringify({ error: { message: "Try later", code: "unavailable" } }), { status, headers: { "content-type": "application/json", "retry-after": "5" } });
   } });
   const account = { walletId: "fixture", wallet: owner.publicKey.toString(), lane: owner.publicKey.toString(), name: "Fixture", apiUrl: server.url.origin, access: "fixture", refresh: "fixture", expires: Date.now() + 60000 };
@@ -55,8 +61,18 @@ test("transport normalizes OpenCode sampling and preserves uncertain payment rec
       expect(response.status).toBe(oversized ? 409 : status);
       expect(await response.text()).toContain(oversized ? "byte limit" : "Try later");
       if (!oversized) expect(response.headers.get("retry-after")).toBe("5");
-      expect(store.request(event.headers["x-fossa-call-id"], account.wallet)).toMatchObject({ stage: "uncertain", signature: "preserved", transaction: "preserved" });
+      const row = store.request(event.headers["x-fossa-call-id"], account.wallet)!;
+      expect(row).toMatchObject({ stage: "uncertain", signature: "preserved", transaction: "preserved" });
+      expect(row.cancelRequested === true).toBe(!oversized && status !== 500);
     }
+    retries = [];
+    const event = { headers: {} as Record<string, string>, sessionID: "fixture", kind: "primary", baseURL: "" };
+    await hooks["model.request"](event);
+    const response = await fetch(`${event.baseURL}/chat/completions`, { method: "POST", headers: event.headers, body: JSON.stringify({ model: model.id, messages: [] }) });
+    expect(await response.json()).toEqual({ ok: true });
+    const id = event.headers["x-fossa-call-id"];
+    expect(retries).toEqual([id, id]);
+    expect(store.request(id, account.wallet)!.cancelRequested).toBeUndefined();
   } finally {
     await cleanup?.(); FossaClient.prototype.start = start; FossaClient.prototype.request = request;
     await server.stop(true); cache[symbol] = previous; store.close(); owner.secretKey.fill(0); rmSync(directory, { recursive: true, force: true });
